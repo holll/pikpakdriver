@@ -114,3 +114,43 @@ func TestBadConfigNotReplaced(t *testing.T) {
 		t.Fatal("invalid config overwritten")
 	}
 }
+
+func TestLegacySessionCaptchaMigration(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(file, []byte(`{"default":"main","profiles":{"main":{"access_token":"secret-access","refresh_token":"secret-refresh","captcha_token":"stale","device_id":"device"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prev := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = prev })
+	init, reads := 0, 0
+	http.DefaultTransport = transport(func(r *http.Request) string {
+		if r.Header.Get("Authorization") != "Bearer secret-access" {
+			t.Fatal("lost access token")
+		}
+		switch r.URL.Path {
+		case "/v1/shield/captcha/init":
+			init++
+			if r.Header.Get("X-Captcha-Token") != "" {
+				t.Fatal("legacy token reused")
+			}
+			return `{"captcha_token":"fresh","expires_in":3600}`
+		case "/drive/v1/files":
+			reads++
+			if r.Header.Get("X-Captcha-Token") != "fresh" {
+				t.Fatal("missing fresh token")
+			}
+			return `{"files":[]}`
+		default:
+			t.Fatal("unexpected login or refresh")
+			return ""
+		}
+	})
+	for range 2 {
+		jsonRun(t, file, 0, "ls", "--no-retry")
+	}
+	cfg, err := load(file)
+	s := cfg.Profiles["main"]
+	if err != nil || init != 1 || reads != 2 || s.CaptchaExpiresAt == 0 || s.Refresh != "secret-refresh" || s.Device != "device" {
+		t.Fatal(init, reads, err)
+	}
+}

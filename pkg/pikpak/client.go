@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -40,6 +41,18 @@ type Session struct {
 	Access  string `json:"access_token"`
 	Refresh string `json:"refresh_token"`
 	Captcha string `json:"captcha_token"`
+	// Unix seconds. With no server TTL, reuse only within the current CLI invocation.
+	CaptchaExpiresAt int64 `json:"captcha_expires_at,omitempty"`
+}
+
+func (s *Session) clearCaptcha() {
+	s.Captcha = ""
+	s.CaptchaExpiresAt = 0
+}
+
+// Reserve ten seconds for clock skew and transit, as in OpenList PR #2241.
+func (s Session) captchaUsable(now time.Time) bool {
+	return s.Captcha != "" && (s.CaptchaExpiresAt == 0 || s.CaptchaExpiresAt > now.Unix()+10)
 }
 
 type Client struct {
@@ -72,21 +85,32 @@ func (c *Client) persist(s Session) error {
 
 type object = map[string]any
 type apiError struct {
-	Status int    `json:"-"`
-	Code   int    `json:"error_code"`
-	Name   string `json:"error"`
+	Status    int    `json:"-"`
+	Code      int    `json:"error_code"`
+	Name      string `json:"error"`
+	hint      string
+	throttled bool
 }
 
 func (e *apiError) Error() string {
 	// Never include a raw response or request body (may contain tokens).
-	hint := ""
-	switch e.Code {
-	case 10:
-		hint = "，操作频繁，请稍后重试"
-	case 4126:
-		hint = "，请重新登录"
+	return fmt.Sprintf("PikPak HTTP %d，错误码 %d (%q)%s", e.Status, e.Code, e.Name, e.hint)
+}
+
+// Only retain fixed messages: error_description can contain account data or URLs.
+func (e *apiError) classify(description string) {
+	desc := strings.ToLower(description)
+	e.throttled = e.Status == http.StatusTooManyRequests || e.Code == 10 || strings.Contains(desc, "too frequent") || strings.Contains(desc, "too many requests")
+	switch {
+	case e.throttled:
+		e.hint = "，操作频繁，请停止请求并稍后再试"
+	case strings.Contains(desc, "captcha_token expired") || strings.Contains(desc, "captcha token expired"):
+		e.hint = "，验证令牌已过期"
+	case e.Code == 9 || e.Name == "captcha_invalid":
+		e.hint = "，验证令牌未被接受，请勿反复重试"
+	case e.Code == 4126:
+		e.hint = "，请重新登录"
 	}
-	return fmt.Sprintf("PikPak HTTP %d，错误码 %d (%q)%s", e.Status, e.Code, e.Name, hint)
 }
 func (c *Client) request(ctx context.Context, method, endpoint string, query url.Values, body, result any, auth bool) error {
 	var data []byte
@@ -128,12 +152,17 @@ func (c *Client) request(ctx context.Context, method, endpoint string, query url
 		return errors.New("PikPak 响应超过 16 MiB")
 	}
 	e := apiError{Status: res.StatusCode}
+	envelope := struct {
+		*apiError
+		Description string `json:"error_description"`
+	}{apiError: &e}
 	if len(raw) > 0 {
-		if err = json.Unmarshal(raw, &e); err != nil && res.StatusCode/100 == 2 {
+		if err = json.Unmarshal(raw, &envelope); err != nil && res.StatusCode/100 == 2 {
 			return fmt.Errorf("PikPak 响应无效: %w", err)
 		}
 	}
 	if e.Status/100 != 2 || e.Code != 0 || e.Name != "" {
+		e.classify(envelope.Description)
 		return &e
 	}
 	if result != nil {
@@ -146,7 +175,8 @@ func (c *Client) request(ctx context.Context, method, endpoint string, query url
 
 // Web protocol parameters from OpenListTeam/OpenList drivers/pikpak (AGPL-3.0).
 func (c *Client) challenge(ctx context.Context, action, email string) error {
-	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	started := time.Now()
+	ts := strconv.FormatInt(started.UnixMilli(), 10)
 	sig := webID + webVersion + webPackage + c.session.Device + ts
 	for _, salt := range []string{"C9qPpZLN8ucRTaTiUMWYS9cQvWOE", "+r6CQVxjzJV6LCV", "F", "pFJRC", "9WXYIDGrwTCz2OiVlgZa90qpECPD6olt", "/750aCr4lm/Sly/c", "RB+DT/gZCrbV", "", "CyLsf7hdkIRxRm215hl", "7xHvLi2tOYP0Y92b", "ZGTXXxu8E/MIWaEDB+Sm/", "1UI3", "E7fP5Pfijd+7K+t6Tg/NhuLq0eEUVChpJSkrKxpO", "ihtqpG6FMt65+Xk+tWUH2", "NhXXU9rg4XXdzo7u5o"} {
 		sig = fmt.Sprintf("%x", md5.Sum([]byte(sig+salt)))
@@ -159,11 +189,23 @@ func (c *Client) challenge(ctx context.Context, action, email string) error {
 	}
 	payload := object{"action": action, "captcha_token": c.session.Captcha, "client_id": webID, "device_id": c.session.Device, "meta": meta, "redirect_uri": "xlaccsdk01://xbase.cloud/callback?state=harbor"}
 	var out struct {
-		Token string `json:"captcha_token"`
-		URL   string `json:"url"`
+		Token     string      `json:"captcha_token"`
+		ExpiresIn json.Number `json:"expires_in"`
+		URL       string      `json:"url"`
 	}
 	if err := c.request(ctx, "POST", user+"/shield/captcha/init", url.Values{"client_id": {webID}}, payload, &out, true); err != nil {
 		return err
+	}
+	// Start the clock before the request, not after a potentially long browser prompt.
+	var expiry int64
+	if out.ExpiresIn != "" {
+		ttl, err := out.ExpiresIn.Int64()
+		if err != nil || ttl < 0 || ttl > math.MaxInt64-started.Unix() {
+			return fmt.Errorf("%w: 验证令牌有效期无效", ErrAuth)
+		}
+		if ttl > 0 {
+			expiry = started.Unix() + ttl
+		}
 	}
 	if out.URL != "" {
 		if c.Verify == nil {
@@ -181,7 +223,11 @@ func (c *Client) challenge(ctx context.Context, action, email string) error {
 		return fmt.Errorf("%w: 验证令牌为空", ErrAuth)
 	}
 	s := c.session
+	if expiry != 0 && time.Now().Unix() >= expiry {
+		return fmt.Errorf("%w: 验证过程中令牌已过期", ErrAuth)
+	}
 	s.Captcha = out.Token
+	s.CaptchaExpiresAt = expiry
 	if email != "" {
 		c.session = s
 		return nil
@@ -223,7 +269,7 @@ func (c *Client) exchange(ctx context.Context, method string, params object) err
 	s.Access = reply.Access
 	s.Refresh = reply.Refresh
 	s.UserID = reply.Sub
-	s.Captcha = ""
+	s.clearCaptcha()
 	return c.persist(s)
 }
 
@@ -244,7 +290,9 @@ func (c *Client) call(ctx context.Context, method, endpoint string, q url.Values
 		return err
 	}
 	for {
-		if c.session.Captcha == "" && !verified {
+		if !verified && !c.session.captchaUsable(time.Now()) {
+			// Never attach a stale token to either the init header or its request body.
+			c.session.clearCaptcha()
 			// The saved access token can expire before the first drive call.
 			// A challenge rejected for that reason must also enter refresh handling.
 			verified = true
@@ -261,19 +309,22 @@ func (c *Client) call(ctx context.Context, method, endpoint string, q url.Values
 			return err
 		}
 		switch {
-		case e.Code == 9:
+		case e.Code == 9 || e.Name == "captcha_invalid":
 			// Never send an explicitly rejected captcha token again. NoRetry
 			// invalidates only the local cache; it makes no follow-up request.
 			if c.session.Captcha != "" {
-				s := c.session
-				s.Captcha = ""
-				if saveErr := c.persist(s); saveErr != nil {
+				c.session.clearCaptcha()
+				if saveErr := c.persist(c.session); saveErr != nil {
 					return errors.Join(ErrAuth, e, saveErr)
 				}
 			}
-			if verified || c.NoRetry {
+			// Only code 9 specifically authorizes recovery. Other captcha errors
+			// (e.g. 4002) can mean throttling or a manual challenge.
+			if verified || c.NoRetry || e.Code != 9 || e.throttled || e.Status >= 500 {
 				return fmt.Errorf("%w: %w", ErrAuth, e)
 			}
+		case e.throttled || e.Status >= 500:
+			return err
 		case e.Code == 4121 || e.Code == 4122 || e.Code == 16 || (e.Status == 401 && e.Code == 0):
 			if c.NoRetry || refreshed {
 				return fmt.Errorf("%w: %w", ErrAuth, e)

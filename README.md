@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-需要 Go 1.25 或更新版本和 Git。以下示例在类 Unix 终端中运行；私有仓库需先配置有访问权限的 GitHub 身份。
+需要 Go 1.25 或更新版本和 Git。以下示例在类 Unix 终端中运行。
 
 ```sh
 git clone https://github.com/holll/pikpakdriver.git
@@ -43,7 +43,7 @@ go build -trimpath -o pikpakdriver ./cmd/pikpakdriver
 | `--profile NAME` | 临时指定账号。新配置的默认名称为 `main`。 |
 | `--config PATH` | 指定配置文件，默认是 `~/.pikpakdriver/config.json`。登录和后续命令应指向同一文件。 |
 | `--json` | 业务命令输出单个 JSON 对象，不进行交互式人机验证。 |
-| `--no-retry` | 业务请求认证失败时不自动刷新或重放。不禁止首次验证初始化、路径解析或正常分页，不代表整个命令只发一个 HTTP 请求。 |
+| `--no-retry` | 业务请求认证失败时不自动刷新或重放。不禁止请求前的验证初始化、路径解析或正常分页，不代表整个命令只发一个 HTTP 请求。 |
 | `--help` | 查看用法，例如 `./pikpakdriver offline add --help`。 |
 
 ### 非交互登录与安全
@@ -143,7 +143,16 @@ fi
 
 **登录成功，为什么上传仍然返回 `captcha_invalid`？**
 
-身份令牌与验证令牌不同。OpenList 的 [PikPak 驱动](https://github.com/OpenListTeam/OpenList/blob/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/pikpak/util.go#L208-L231) 将错误码 `9` 按验证令牌过期处理。它本身不能证明密码错误、账号被封禁或必须手动解验证码。当前客户端未跟踪验证令牌的 `expires_in`；收到错误码 `9` 后会清除被拒绝的缓存令牌。使用 `--no-retry` 时会停止，不重放该请求。请勿循环重试，尤其不要反复登录或提交写操作。
+身份令牌与验证令牌不同。OpenList 的 [PikPak 驱动](https://github.com/OpenListTeam/OpenList/blob/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/pikpak/util.go#L208-L231) 将错误码 `9` 按验证令牌过期处理。它本身不能证明密码错误、账号被封禁或必须手动解验证码。
+
+参考 [OpenList PR #2241](https://github.com/OpenListTeam/OpenList/pull/2241)，客户端按以下规则管理验证令牌：
+
+- 服务端返回正数 `expires_in` 时，按秒计算绝对到期时间，随账号保存为 `captcha_expires_at`（Unix 秒）。下次请求时，剩余有效期不超过 10 秒就先重新初始化，不向业务接口发送旧令牌。
+- **从旧版升级无需重新登录**。没有到期时间的旧配置会在下一次业务请求前重新初始化验证令牌。若服务端未提供有效期或返回零，仅在当前 CLI 进程内复用该令牌。
+- 收到错误码 `9` 时清除被拒绝的令牌和到期时间；默认仅对明确失效的缓存令牌尝试一次验证更新。`--no-retry` 禁止失败后重放，但不会阻止请求前的有效期检查。遇到其他 `captcha_invalid`（如 `4002`）、限流或服务端 5xx 时，不自动重放。
+- 错误提示只提取 `error_description` 中可识别的原因，不打印包含账号信息或链接的原文。请勿循环重试，尤其不要反复登录或提交写操作。
+
+以上逻辑已用模拟请求验证，真实上传仍待确认。
 
 **提示需要人机验证怎么办？**
 

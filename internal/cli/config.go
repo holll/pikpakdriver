@@ -99,6 +99,11 @@ func (a *app) connect(ctx context.Context, login bool) (*pikpak.Client, error) {
 		return nil, fmt.Errorf("%w: 配置 %q 未登录，请执行 pikpakdriver login", pikpak.ErrAuth, a.profile)
 	}
 	current := old
+	// Legacy profiles and responses without a TTL have no reliable cross-process
+	// lifetime. Keep old intact for the compare-and-swap on save.
+	if current.CaptchaExpiresAt == 0 {
+		current.Captcha = ""
+	}
 	if login {
 		current = pikpak.Session{Device: old.Device, Refresh: strings.TrimSpace(os.Getenv("PIKPAK_REFRESH_TOKEN"))}
 	}
