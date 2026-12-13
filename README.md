@@ -1,0 +1,166 @@
+# pikpakdriver
+
+用 Go 编写的非官方 PikPak 网盘命令行工具。可以在终端管理文件、查询容量与会员状态、上传下载、管理离线任务，也可以用 `--json` 接入脚本。命令和输出格式参考 [115driver](https://github.com/holll/115driver)，**无需部署 OpenList**，不读取 115 的账号配置。
+
+> **验证范围**：已用真实账号验证登录、账号与会员信息、容量、根目录列表、创建目录、按 ID 解析目录和离线任务列表。上传测试在初始化阶段遇到 `captcha_invalid` 后停止，尚未验证真实 OSS 传输、下载及其他写操作。重要数据请先备份，首次写入建议使用独立测试目录。
+
+[快速开始](#快速开始) · [账号与配置](#账号与配置) · [文件管理](#文件管理) · [上传与下载](#上传与下载) · [离线任务](#离线任务) · [脚本接口](#脚本接口) · [常见问题](#常见问题) · [开发与许可](#开发与许可)
+
+## 快速开始
+
+需要 Go 1.25 或更新版本和 Git。以下示例在类 Unix 终端中运行；私有仓库需先配置有访问权限的 GitHub 身份。
+
+```sh
+git clone https://github.com/holll/pikpakdriver.git
+cd pikpakdriver
+go build -trimpath -o pikpakdriver ./cmd/pikpakdriver
+./pikpakdriver --help
+```
+
+首次登录时按提示输入邮箱和密码，密码不会回显。先用小范围只读请求确认会话可用：
+
+```sh
+./pikpakdriver login
+./pikpakdriver --no-retry ls / -l --limit 5
+```
+
+后续直接使用已保存的会话，无需每次登录。想在任意目录调用，可执行 `go install ./cmd/pikpakdriver`，将 `GOBIN`（默认通常为 `$(go env GOPATH)/bin`）加入 `PATH`，之后省略示例中的 `./`。
+
+## 账号与配置
+
+```sh
+./pikpakdriver whoami              # 账号 ID、邮箱和昵称
+./pikpakdriver info                # 已用、总容量和回收站占用，单位为字节
+./pikpakdriver vip                 # 会员类型、状态和到期时间
+./pikpakdriver config list         # 本地配置路径、默认账号和已登录账号名
+./pikpakdriver login --profile work
+./pikpakdriver --profile work ls / # 仅本次使用 work
+./pikpakdriver config use work     # 切换后续命令的默认账号
+```
+
+| 全局选项 | 用途 |
+| --- | --- |
+| `--profile NAME` | 临时指定账号。新配置的默认名称为 `main`。 |
+| `--config PATH` | 指定配置文件，默认是 `~/.pikpakdriver/config.json`。登录和后续命令应指向同一文件。 |
+| `--json` | 业务命令输出单个 JSON 对象，不进行交互式人机验证。 |
+| `--no-retry` | 业务请求认证失败时不自动刷新或重放。不禁止首次验证初始化、路径解析或正常分页，不代表整个命令只发一个 HTTP 请求。 |
+| `--help` | 查看用法，例如 `./pikpakdriver offline add --help`。 |
+
+### 非交互登录与安全
+
+`login` 支持两种凭据来源，任选一种，由密钥管理器注入环境变量后执行 `./pikpakdriver login --json`：
+
+- 邮箱与密码：`PIKPAK_EMAIL` 和 `PIKPAK_PASSWORD`。也可通过 `--email` 指定邮箱。
+- Web 客户端刷新令牌：`PIKPAK_REFRESH_TOKEN`。不要与密码或 `--email` 混用。
+
+登录成功后移除凭据环境变量。刷新令牌可能轮换，不要在多个客户端间共享同一令牌。网络代理可使用 `HTTPS_PROXY` 和 `NO_PROXY`。
+
+**密码不写盘，但配置文件中的会话令牌为明文。** Unix 下新建配置目录和文件的权限分别为 `0700`、`0600`。请将配置放在仓库之外，不要上传配置、验证链接、临时直链或带有私人文件名的完整日志。
+
+## 文件管理
+
+远端路径从 `/` 开始，按大小写精确匹配，不接受 `.`、`..`。含空格的路径请用引号包裹。若同一目录下有重名项，用 `ls -l` 查看 ID，再以 `id:文件ID` 代替已有文件或目录的整个路径；`mkdir` 需要新路径。
+
+```sh
+./pikpakdriver ls / -l --limit 20 --offset 0
+./pikpakdriver stat '/资料/会议记录.txt'
+./pikpakdriver stat 'id:替换为实际文件ID'
+./pikpakdriver search '会议' -d '/资料' --limit 20 --max-dirs 50
+```
+
+- `ls` 默认返回 100 项，`--limit` 可设为 1–500。下一页使用上次输出的 `next_offset`；文本模式会在标准错误流提示下一页偏移量。
+- 为避免误操作，按路径查找会检查父目录的所有分页。已知 ID 时可减少查找请求。
+- `search` 在客户端逐目录搜索，名称匹配不区分大小写。默认最多访问 100 个目录、返回 30 项。`truncated: true` 表示结果可能不完整。
+
+以下是独立的写操作示例，执行前请替换路径并确认目标：
+
+```sh
+./pikpakdriver mkdir -p '/资料/归档'
+./pikpakdriver cp '/资料/会议记录.txt' '/资料/归档'
+./pikpakdriver mv '/资料/照片' '/资料/归档'
+./pikpakdriver rename '/资料/草稿.txt' '定稿.txt'
+./pikpakdriver rm '/资料/不再需要.txt'
+```
+
+`cp` 和 `mv` 的目标是已有目录；返回成功表示已提交，服务端可能异步完成。`rename` 的第二个参数是新名称，不是完整路径。`rm` 移到回收站，不永久删除，拒绝操作根目录。**文件不要求确认**；目录默认要求确认，`-f` 跳过确认，在 JSON 模式下删除目录必须明确加 `-f`。
+
+## 上传与下载
+
+```sh
+./pikpakdriver upload ./note.txt ./photos '/资料'
+./pikpakdriver download '/资料/note.txt' ./note-copy.txt --timeout 30m
+./pikpakdriver link '/资料/note.txt'
+```
+
+- **上传**：最后一个参数为已有远端目录，前面可传多个本地文件或目录。递归上传保留目录名，包括隐藏文件；遇到符号链接或特殊文件会报错。先计算 GCID 尝试秒传，未命中时使用 OSS，超过 10 MiB 使用串行分片。遇错停止，已成功的文件不会回滚。暂不支持断点续传。
+- **下载**：仅下载单个原文件，目标为已有目录或新文件名，不覆盖已有文件。先写同目录临时文件，检查大小后通过硬链接发布，因此目标文件系统需支持硬链接。默认总超时 `2h`，`--timeout 0` 取消总超时。
+- **直链**：`link` 输出临时原文件 URL，可能包含访问凭据，不要写入公开日志。
+
+## 离线任务
+
+```sh
+./pikpakdriver offline list
+./pikpakdriver offline add 'https://example.org/data.zip' -d '/资料' --name data.zip
+./pikpakdriver offline rm '替换为实际任务ID'
+```
+
+请将示例 URL 替换为自己有权下载的 HTTP(S) 或 `magnet:?xt=...` 链接。目标目录默认为 `/`。任务创建成功不代表下载完成，可用 `offline list` 查看进度。`offline rm` 只移除指定任务，保留网盘文件。
+
+## 脚本接口
+
+业务命令使用 `--json` 时，标准输出是单个 JSON 对象。空目录示例：
+
+```json
+{"success":true,"code":0,"data":{"path":"/","files":[],"offset":0,"limit":100,"has_more":false,"next_offset":0}}
+```
+
+下面的 Bash 示例依赖 `jq`，只读取一页。先判断 CLI 的退出状态，避免把认证失败误判为空目录：
+
+```bash
+if result=$(./pikpakdriver --json --no-retry ls / --limit 20); then
+  jq -r '.data.files[] | [.file_id, .name, .size] | @tsv' <<<"$result"
+else
+  status=$?
+  jq -r '.error' <<<"$result" >&2
+  exit "$status"
+fi
+```
+
+失败时 `success` 为 `false`，`error` 给出错误信息。批量上传中途失败时可检查 `data.uploaded` 中已完成的项目，避免重复上传。`code` 是 CLI 退出码，不是 PikPak 服务端的 `error_code`。
+
+| 退出码 | 含义 |
+| ---: | --- |
+| 0 | 成功 |
+| 1 | 一般错误 |
+| 2 | 登录或验证失败 |
+| 3 | 远端路径不存在 |
+| 4 | 网络错误或超时 |
+| 5 | 参数错误或缺少必要确认 |
+
+`--help` 和 `--version` 输出文本；脚本读取版本时用 `./pikpakdriver version --json`。
+
+## 常见问题
+
+**登录成功，为什么上传仍然返回 `captcha_invalid`？**
+
+身份令牌与验证令牌不同。OpenList 的 [PikPak 驱动](https://github.com/OpenListTeam/OpenList/blob/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/pikpak/util.go#L208-L231) 将错误码 `9` 按验证令牌过期处理。它本身不能证明密码错误、账号被封禁或必须手动解验证码。当前客户端未跟踪验证令牌的 `expires_in`；收到错误码 `9` 后会清除被拒绝的缓存令牌。使用 `--no-retry` 时会停止，不重放该请求。请勿循环重试，尤其不要反复登录或提交写操作。
+
+**提示需要人机验证怎么办？**
+
+暂停自动化任务。若交互终端显示验证链接，请在浏览器中手动完成验证后回到终端按回车。`--json` 不显示交互验证链接。若提示操作频繁，请停止请求，稍后通过官方客户端确认账号状态。
+
+**提示会话已被其他进程更新怎么办？**
+
+程序在写入配置时加短时文件锁并原子替换配置，不会覆盖检测到的其他进程更新。避免并发刷新同一账号。写操作报错后先确认远端结果，再决定是否重新提交。
+
+## 开发与许可
+
+```sh
+go test -race -cover ./...
+go vet ./...
+go mod verify
+```
+
+测试使用模拟 HTTP 响应和临时配置，不需要真实账号。命令行入口在 [cmd/pikpakdriver](cmd/pikpakdriver)，命令和配置管理在 [internal/cli](internal/cli)，网盘 API、路径解析、任务与传输在 [pkg/pikpak](pkg/pikpak)。
+
+本项目采用 [GNU AGPL v3.0](LICENSE)。Web 协议参数、验证流程、网盘与离线请求、上传端点处理参考并适配自 [OpenListTeam/OpenList 的 PikPak 驱动](https://github.com/OpenListTeam/OpenList/tree/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/pikpak)，GCID 算法参考 [OpenList 的实现](https://github.com/OpenListTeam/OpenList/blob/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/pkg/utils/hash/gcid.go)。感谢上游贡献者。本项目与 PikPak 官方无隶属关系。

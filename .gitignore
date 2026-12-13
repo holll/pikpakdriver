@@ -1,0 +1,10 @@
+/pikpakdriver
+/bin/
+/dist/
+*.exe
+*.test
+*.part
+*.lock
+.env
+config.json
+coverage.out
