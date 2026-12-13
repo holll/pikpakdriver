@@ -8,6 +8,28 @@
 
 ## 快速开始
 
+### 下载预编译程序
+
+从 [GitHub Releases](https://github.com/holll/pikpakdriver/releases/latest) 下载系统对应的压缩包和同一版本的 `SHA256SUMS`，无需安装 Go。选择 **Assets** 下以 `pikpakdriver_` 开头的文件，不是 GitHub 自动生成的 Source code。
+
+| 系统 | Intel / AMD 64 位 | ARM 64 位 |
+| --- | --- | --- |
+| Linux | `linux_amd64.tar.gz` | `linux_arm64.tar.gz` |
+| macOS | `darwin_amd64.tar.gz` | `darwin_arm64.tar.gz`（Apple 芯片） |
+| Windows | `windows_amd64.zip` | `windows_arm64.zip` |
+
+以 Linux x86-64 的 `v0.1.0` 为例，在下载目录中校验、解压并检查版本：
+
+```sh
+pkg=pikpakdriver_v0.1.0_linux_amd64.tar.gz
+grep -F "  $pkg" SHA256SUMS | sha256sum -c - && tar -xzf "$pkg" pikpakdriver
+./pikpakdriver version
+```
+
+macOS 使用 `shasum -a 256 压缩包文件名`，Windows PowerShell 使用 `Get-FileHash 压缩包文件名 -Algorithm SHA256`。与 `SHA256SUMS` 对应行核对一致后再解压。Windows 请在终端运行 `.\pikpakdriver.exe version`，后续示例中的 `./pikpakdriver` 也替换为 `.\pikpakdriver.exe`。
+
+### 从源码构建（可选）
+
 需要 Go 1.25 或更新版本和 Git。以下示例在类 Unix 终端中运行。
 
 ```sh
@@ -17,7 +39,9 @@ go build -trimpath -o pikpakdriver ./cmd/pikpakdriver
 ./pikpakdriver --help
 ```
 
-首次登录时按提示输入邮箱和密码，密码不会回显。先用小范围只读请求确认会话可用：
+### 首次登录
+
+按提示输入邮箱和密码，密码不会回显。先用小范围只读请求确认会话可用：
 
 ```sh
 ./pikpakdriver login
@@ -186,5 +210,7 @@ go mod verify
 ```
 
 测试使用模拟 HTTP 响应和临时配置，不需要真实账号。命令行入口在 [cmd/pikpakdriver](cmd/pikpakdriver)，命令和配置管理在 [internal/cli](internal/cli)，网盘 API、路径解析、任务与传输在 [pkg/pikpak](pkg/pikpak)。
+
+[GitHub Actions](https://github.com/holll/pikpakdriver/actions/workflows/release.yml) 在 PR 和 `main` 推送时运行测试及六平台交叉构建。推送 `v主版本.次版本.修订号` 标签时，只有全部检查通过才会发布 GitHub Release。可在 Linux 上用 `bash scripts/build-release.sh v0.1.0 dist` 测试打包（需 Python 3、GNU coreutils 和空的输出目录）；本地脚本不会发布版本。
 
 本项目采用 [GNU AGPL v3.0](LICENSE)。Web 协议参数、验证流程、网盘与离线请求、上传端点处理参考并适配自 [OpenListTeam/OpenList 的 PikPak 驱动](https://github.com/OpenListTeam/OpenList/tree/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/pikpak)，GCID 算法参考 [OpenList 的实现](https://github.com/OpenListTeam/OpenList/blob/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/pkg/utils/hash/gcid.go)。感谢上游贡献者。本项目与 PikPak 官方无隶属关系。
