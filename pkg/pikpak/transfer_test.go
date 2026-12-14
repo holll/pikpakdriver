@@ -85,7 +85,8 @@ func TestOSS(t *testing.T) {
 			if err = f.Truncate(size); err != nil {
 				t.Fatal(err)
 			}
-			var putBytes int64
+			var putBytes, previous int64
+			var callbacks int
 			var finished, aborted bool
 			c := stub(t, func(r *http.Request) *http.Response {
 				if r.URL.Host != "bucket.mypikpak.com" || r.Header.Get("X-OSS-Security-Token") != "token" || r.URL.Scheme != "https" {
@@ -118,12 +119,21 @@ func TestOSS(t *testing.T) {
 					return nil
 				}
 			})
-			err = c.put(t.Context(), ossParams{KeyID: "key", Secret: "secret", Token: "token", Bucket: "bucket", Endpoint: "https://upload-a10b.mypikpak.net", Key: "file"}, f, size)
+			err = c.put(t.Context(), ossParams{KeyID: "key", Secret: "secret", Token: "token", Bucket: "bucket", Endpoint: "https://upload-a10b.mypikpak.net", Key: "file"}, f, size, func(n int64) {
+				if n <= previous || n > size {
+					t.Errorf("invalid OSS upload progress: %d -> %d", previous, n)
+				}
+				previous = n
+				callbacks++
+			})
 			if mode == "abort" {
-				if err == nil || !aborted || finished {
+				if err == nil || !aborted || finished || callbacks != 0 {
 					t.Fatal(err, aborted, finished)
 				}
 				return
+			}
+			if previous != size || (mode == "multi" && callbacks <= 2) {
+				t.Fatalf("progress %d, events %d", previous, callbacks)
 			}
 			if err != nil || putBytes != size || aborted || finished != (mode == "multi") {
 				t.Fatal(err, putBytes, aborted, finished)
@@ -165,5 +175,44 @@ func TestUploadCaptchaStop(t *testing.T) {
 				t.Fatal("must invalidate only the rejected captcha token")
 			}
 		})
+	}
+}
+
+func TestDownloadRequest(t *testing.T) {
+	calls := 0
+	c := stub(t, func(r *http.Request) *http.Response {
+		calls++
+		switch r.URL.Host {
+		case "api-drive.mypikpak.net":
+			return ok(`{"id":"file","kind":"drive#file","name":"file","size":1,"web_content_link":"https://first.invalid/file?s=secret"}`)
+		case "first.invalid", "second.invalid":
+			for _, key := range []string{"Cookie", "Authorization", "X-Device-Id", "X-Captcha-Token", "Referer"} {
+				if r.Header.Get(key) != "" {
+					t.Fatalf("leaked %s", key)
+				}
+			}
+			redirect := response(302, "")
+			target := "https://second.invalid/data"
+			if r.URL.Host == "second.invalid" {
+				target = "http://insecure.invalid/"
+			}
+			redirect.Header.Set("Location", target)
+			return redirect
+		default:
+			t.Fatal("unexpected redirect")
+			return nil
+		}
+	})
+	req, client, err := c.DownloadRequest(t.Context(), "id:file")
+	if err != nil || req.URL.Query().Get("s") != "secret" || req.Header.Get("Accept-Encoding") != "identity" || calls != 1 {
+		t.Fatal("request not prepared independently")
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal("download failed")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 302 || calls != 3 {
+		t.Fatal("unexpected redirect count or downgrade")
 	}
 }

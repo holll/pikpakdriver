@@ -24,9 +24,7 @@ func response(status int, body string) *http.Response {
 func ok(s string) *http.Response { return response(200, s) }
 func stub(t *testing.T, m mock) *Client {
 	t.Helper()
-	c := New(Session{Access: "old", Refresh: "refresh", Captcha: "challenge"}, nil)
-	c.http.Transport = m
-	return c
+	return NewWithTransport(Session{Access: "old", Refresh: "refresh", Captcha: "challenge"}, nil, m)
 }
 func payload(t *testing.T, r *http.Request) object {
 	t.Helper()

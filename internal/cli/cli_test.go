@@ -32,6 +32,7 @@ func jsonRun(t *testing.T, file string, want int, args ...string) obj {
 	return env
 }
 func TestCLI(t *testing.T) {
+	t.Setenv("PIKPAKDRIVER_PROXY", "")
 	file := filepath.Join(t.TempDir(), "profile", "config.json")
 	t.Setenv("PIKPAK_EMAIL", "example@example.org")
 	t.Setenv("PIKPAK_PASSWORD", "secret-password")
@@ -105,6 +106,7 @@ func TestCLI(t *testing.T) {
 	}
 }
 func TestBadConfigNotReplaced(t *testing.T) {
+	t.Setenv("PIKPAKDRIVER_PROXY", "")
 	file := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(file, []byte("broken"), 0600); err != nil {
 		t.Fatal(err)
@@ -116,6 +118,7 @@ func TestBadConfigNotReplaced(t *testing.T) {
 }
 
 func TestLegacySessionCaptchaMigration(t *testing.T) {
+	t.Setenv("PIKPAKDRIVER_PROXY", "")
 	file := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(file, []byte(`{"default":"main","profiles":{"main":{"access_token":"secret-access","refresh_token":"secret-refresh","captcha_token":"stale","device_id":"device"}}}`), 0600); err != nil {
 		t.Fatal(err)

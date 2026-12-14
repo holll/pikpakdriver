@@ -107,7 +107,11 @@ func (a *app) connect(ctx context.Context, login bool) (*pikpak.Client, error) {
 	if login {
 		current = pikpak.Session{Device: old.Device, Refresh: strings.TrimSpace(os.Getenv("PIKPAK_REFRESH_TOKEN"))}
 	}
-	client := pikpak.New(current, func(s pikpak.Session) error {
+	rt, err := proxyTransport(os.Getenv("PIKPAKDRIVER_PROXY"))
+	if err != nil {
+		return nil, err
+	}
+	client := pikpak.NewWithTransport(current, func(s pikpak.Session) error {
 		err := update(ctx, a.file, func(cfg *config) error {
 			if cfg.Profiles[a.profile] != old {
 				return errors.New("会话已被其他进程更新，请重试")
@@ -119,7 +123,7 @@ func (a *app) connect(ctx context.Context, login bool) (*pikpak.Client, error) {
 			old = s
 		}
 		return err
-	})
+	}, rt)
 	client.NoRetry = a.noRetry
 	if !a.json && term.IsTerminal(int(os.Stdin.Fd())) {
 		client.Verify = func(ctx context.Context, link string) error {

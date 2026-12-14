@@ -36,6 +36,34 @@ func (c *Client) Original(ctx context.Context, p string) (File, error) {
 	}
 	return f, nil
 }
+
+// DownloadRequest resolves a fresh signed URL without fetching its contents.
+// Use the returned client to preserve proxy and redirect policy. The URL is
+// sensitive: do not log it or errors from client.Do, or persist it in jobs.
+func (c *Client) DownloadRequest(ctx context.Context, p string) (*http.Request, *http.Client, error) {
+	f, err := c.Original(ctx, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.cdnRequest(ctx, f.Link)
+}
+func (c *Client) cdnRequest(ctx context.Context, link string) (*http.Request, *http.Client, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", link, nil)
+	if err != nil {
+		return nil, nil, errors.New("直链无效")
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	// Do not forward API credentials to the CDN or echo signed URLs on errors.
+	cdn := &http.Client{Transport: c.http.Transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		if len(via) > 5 || r.URL.Scheme != "https" || r.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		r.Header.Del("Referer") // signed query parameters must not be forwarded
+		return nil
+	}}
+	return req, cdn, nil
+}
+
 func (c *Client) Download(ctx context.Context, p, dest string) (string, error) {
 	f, err := c.Original(ctx, p)
 	if err != nil {
@@ -52,18 +80,10 @@ func (c *Client) Download(ctx context.Context, p, dest string) (string, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", f.Link, nil)
+	req, cdn, err := c.cdnRequest(ctx, f.Link)
 	if err != nil {
-		return "", errors.New("直链无效")
+		return "", err
 	}
-	req.Header.Set("Accept-Encoding", "identity")
-	// Do not forward API credentials to the CDN or echo signed URLs on errors.
-	cdn := &http.Client{Transport: c.http.Transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 5 || r.URL.Scheme != "https" || r.URL.User != nil {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}}
 	res, err := cdn.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -154,7 +174,20 @@ func (p ossParams) endpoint() (string, error) {
 	}
 	return "https://" + host, nil
 }
-func (c *Client) put(ctx context.Context, p ossParams, f *os.File, size int64) error {
+
+// OSS reports bytes consumed per PUT, not per file. Only attach listeners to
+// payload PUTs, never to GCID reads or multipart control requests.
+type partProgress struct {
+	start  int64
+	report func(int64)
+}
+
+func (p partProgress) ProgressChanged(event *oss.ProgressEvent) {
+	if p.report != nil && event.EventType == oss.TransferDataEvent {
+		p.report(p.start + event.ConsumedBytes)
+	}
+}
+func (c *Client) put(ctx context.Context, p ossParams, f *os.File, size int64, report func(int64)) error {
 	endpoint, err := p.endpoint()
 	if err != nil {
 		return err
@@ -173,7 +206,7 @@ func (c *Client) put(ctx context.Context, p ossParams, f *os.File, size int64) e
 	}
 	opt := oss.WithContext(ctx)
 	if size <= 10<<20 {
-		return b.PutObject(p.Key, io.NewSectionReader(f, 0, size), opt, oss.ContentLength(size))
+		return b.PutObject(p.Key, io.NewSectionReader(f, 0, size), opt, oss.ContentLength(size), oss.Progress(partProgress{0, report}))
 	}
 	partSize := max(int64(16<<20), (size-1)/10000+1)
 	job, err := b.InitiateMultipartUpload(p.Key, opt)
@@ -191,7 +224,7 @@ func (c *Client) put(ctx context.Context, p ossParams, f *os.File, size int64) e
 	var parts []oss.UploadPart
 	for start := int64(0); start < size; start += partSize {
 		n := min(partSize, size-start)
-		part, err := b.UploadPart(job, io.NewSectionReader(f, start, n), n, len(parts)+1, opt)
+		part, err := b.UploadPart(job, io.NewSectionReader(f, start, n), n, len(parts)+1, opt, oss.Progress(partProgress{start, report}))
 		if err != nil {
 			return err
 		}
@@ -208,7 +241,7 @@ type Uploaded struct {
 	Rapid bool   `json:"rapid"`
 }
 
-func (c *Client) uploadFile(ctx context.Context, local, parent string) (Uploaded, error) {
+func (c *Client) uploadFile(ctx context.Context, local, parent string, report func(int64)) (Uploaded, error) {
 	f, err := os.Open(local)
 	if err != nil {
 		return Uploaded{}, err
@@ -233,7 +266,7 @@ func (c *Client) uploadFile(ctx context.Context, local, parent string) (Uploaded
 		return Uploaded{}, fmt.Errorf("初始化上传 (POST /drive/v1/files): %w", err)
 	}
 	if out.Resumable != nil {
-		if err = c.put(ctx, out.Resumable.Params, f, st.Size()); err != nil {
+		if err = c.put(ctx, out.Resumable.Params, f, st.Size(), report); err != nil {
 			return Uploaded{}, fmt.Errorf("OSS 上传失败: %w", err)
 		}
 	} else if out.File.ID == "" {
@@ -244,6 +277,14 @@ func (c *Client) uploadFile(ctx context.Context, local, parent string) (Uploaded
 
 // Upload stops at the first error. Completed files remain visible to callers.
 func (c *Client) Upload(ctx context.Context, paths []string, dest string) ([]Uploaded, error) {
+	return c.UploadWithProgress(ctx, paths, dest, nil)
+}
+
+// UploadWithProgress reports absolute bytes read by OSS for each local file
+// (reset for each file). Instant uploads have no payload and emit no events.
+// The callback runs on the request path; it must not block or use this Client.
+// The final byte count does not guarantee server acceptance: check the error.
+func (c *Client) UploadWithProgress(ctx context.Context, paths []string, dest string, report func(local string, n int64)) ([]Uploaded, error) {
 	parent, err := c.Dir(ctx, dest)
 	if err != nil {
 		return nil, fmt.Errorf("解析上传目标目录: %w", err)
@@ -276,7 +317,11 @@ func (c *Client) Upload(ctx context.Context, paths []string, dest string) ([]Upl
 			if !d.Type().IsRegular() {
 				return fmt.Errorf("不上传符号链接或特殊文件: %s", p)
 			}
-			file, e := c.uploadFile(ctx, p, pid)
+			var progress func(int64)
+			if report != nil {
+				progress = func(n int64) { report(p, n) }
+			}
+			file, e := c.uploadFile(ctx, p, pid, progress)
 			if e != nil {
 				return fmt.Errorf("%s: %w", p, e)
 			}

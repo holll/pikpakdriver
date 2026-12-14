@@ -66,12 +66,18 @@ type Client struct {
 }
 
 func New(s Session, save func(Session) error) *Client {
+	return NewWithTransport(s, save, nil)
+}
+
+// NewWithTransport uses rt for every API, CDN and OSS request. A nil rt
+// preserves net/http defaults; an explicit transport never falls back to them.
+func NewWithTransport(s Session, save func(Session) error, rt http.RoundTripper) *Client {
 	if s.Device == "" {
 		var id [16]byte
 		rand.Read(id[:])
 		s.Device = hex.EncodeToString(id[:])
 	}
-	return &Client{session: s, save: save, http: &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &Client{session: s, save: save, http: &http.Client{Transport: rt, Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (c *Client) persist(s Session) error {
 	if c.save != nil {

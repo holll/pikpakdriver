@@ -8,6 +8,8 @@
 
 ## 快速开始
 
+如需直接集成 Go SDK，在自己的 Go 模块中执行 `go get github.com/holll/pikpakdriver/pkg/pikpak@v0.2.0`。无需安装 CLI。
+
 ### 下载预编译程序
 
 从 [GitHub Releases](https://github.com/holll/pikpakdriver/releases/latest) 下载系统对应的压缩包和同一版本的 `SHA256SUMS`，无需安装 Go。选择 **Assets** 下以 `pikpakdriver_` 开头的文件，不是 GitHub 自动生成的 Source code。
@@ -18,10 +20,10 @@
 | macOS | `darwin_amd64.tar.gz` | `darwin_arm64.tar.gz`（Apple 芯片） |
 | Windows | `windows_amd64.zip` | `windows_arm64.zip` |
 
-以 Linux x86-64 的 `v0.1.0` 为例，在下载目录中校验、解压并检查版本：
+以 Linux x86-64 的 `v0.2.0` 为例，在下载目录中校验、解压并检查版本：
 
 ```sh
-pkg=pikpakdriver_v0.1.0_linux_amd64.tar.gz
+pkg=pikpakdriver_v0.2.0_linux_amd64.tar.gz
 grep -F "  $pkg" SHA256SUMS | sha256sum -c - && tar -xzf "$pkg" pikpakdriver
 ./pikpakdriver version
 ```
@@ -77,9 +79,21 @@ go build -trimpath -o pikpakdriver ./cmd/pikpakdriver
 - 邮箱与密码：`PIKPAK_EMAIL` 和 `PIKPAK_PASSWORD`。也可通过 `--email` 指定邮箱。
 - Web 客户端刷新令牌：`PIKPAK_REFRESH_TOKEN`。不要与密码或 `--email` 混用。
 
-登录成功后移除凭据环境变量。刷新令牌可能轮换，不要在多个客户端间共享同一令牌。网络代理可使用 `HTTPS_PROXY` 和 `NO_PROXY`。
+登录成功后移除凭据环境变量。刷新令牌可能轮换，不要在多个客户端间共享同一令牌。
 
 **密码不写盘，但配置文件中的会话令牌为明文。** Unix 下新建配置目录和文件的权限分别为 `0700`、`0600`。请将配置放在仓库之外，不要上传配置、验证链接、临时直链或带有私人文件名的完整日志。
+
+### 单独设置代理（v0.2.0 起）
+
+```sh
+PIKPAKDRIVER_PROXY=http://127.0.0.1:7890 ./pikpakdriver ls /
+PIKPAKDRIVER_PROXY=socks5h://127.0.0.1:1080 ./pikpakdriver download /note.txt .
+PIKPAKDRIVER_PROXY=direct ./pikpakdriver info
+```
+
+- 未设置或留空：使用 Go 默认网络策略，包括 `HTTPS_PROXY` 和 `NO_PROXY`。`direct` 强制直连。
+- 指定 `http://`、`https://`、`socks5://` 或 `socks5h://` 代理时，优先于环境代理及 `NO_PROXY`，覆盖登录、令牌刷新、网盘 API、CDN 下载和 OSS 上传。代理失效时不会切回直连。浏览器内的人工验证不受此设置控制。
+- 认证代理支持 `协议://用户名:密码@主机:端口`，特殊字符请做 URL 编码。不要把真实代理凭据写入命令历史、脚本或日志；建议由密钥管理器注入。代理不会写入 CLI 账号配置。以上变量仅作用于独立 CLI，不自动应用于使用 SDK 的服务。
 
 ## 文件管理
 
@@ -119,6 +133,24 @@ go build -trimpath -o pikpakdriver ./cmd/pikpakdriver
 - **上传**：最后一个参数为已有远端目录，前面可传多个本地文件或目录。递归上传保留目录名，包括隐藏文件；遇到符号链接或特殊文件会报错。先计算 GCID 尝试秒传，未命中时使用 OSS，超过 10 MiB 使用串行分片。遇错停止，已成功的文件不会回滚。暂不支持断点续传。
 - **下载**：仅下载单个原文件，目标为已有目录或新文件名，不覆盖已有文件。先写同目录临时文件，检查大小后通过硬链接发布，因此目标文件系统需支持硬链接。默认总超时 `2h`，`--timeout 0` 取消总超时。
 - **直链**：`link` 输出临时原文件 URL，可能包含访问凭据，不要写入公开日志。
+
+### 在 Go 服务中使用（v0.2.0 起）
+
+保留原 `pikpak.New`、`Download`、`Upload`。服务可用 `NewWithTransport(session, save, rt)` 为每个账号传入独立的 `http.RoundTripper`，无需修改进程级默认代理。每个客户端应串行使用。
+
+```go
+c := pikpak.NewWithTransport(session, save, rt)
+req, cdn, err := c.DownloadRequest(ctx, remotePath)
+if err != nil { return err }
+// req.URL 是临时直链，尚未读取正文。请保留返回的请求头和客户端策略。
+resp, err := cdn.Do(req)
+if err != nil { return errors.New("下载连接失败") } // 原始错误可能包含签名
+defer resp.Body.Close()
+if resp.StatusCode != http.StatusOK { return fmt.Errorf("下载 HTTP %d", resp.StatusCode) }
+// 由调用方将 resp.Body 落盘并校验内容；成功后再执行上传。
+```
+
+`UploadWithProgress(ctx, paths, dest, func(local string, n int64) { ... })` 按文件报告 OSS 已读取的累计有效字节，分片连续计数；GCID 计算和秒传不产生上传字节。回调须简短、线程安全，不得重入客户端。读完字节不代表服务端已确认上传，请检查方法返回值。请勿记录、存储或公开带签名的链接。
 
 ## 离线任务
 
@@ -211,6 +243,6 @@ go mod verify
 
 测试使用模拟 HTTP 响应和临时配置，不需要真实账号。命令行入口在 [cmd/pikpakdriver](cmd/pikpakdriver)，命令和配置管理在 [internal/cli](internal/cli)，网盘 API、路径解析、任务与传输在 [pkg/pikpak](pkg/pikpak)。
 
-[GitHub Actions](https://github.com/holll/pikpakdriver/actions/workflows/release.yml) 在 PR 和 `main` 推送时运行测试及六平台交叉构建。推送 `v主版本.次版本.修订号` 标签时，只有全部检查通过才会发布 GitHub Release。可在 Linux 上用 `bash scripts/build-release.sh v0.1.0 dist` 测试打包（需 Python 3、GNU coreutils 和空的输出目录）；本地脚本不会发布版本。
+[GitHub Actions](https://github.com/holll/pikpakdriver/actions/workflows/release.yml) 在 PR 和 `main` 推送时运行测试及六平台交叉构建。推送 `v主版本.次版本.修订号` 标签时，只有全部检查通过才会发布 GitHub Release。可在 Linux 上用 `bash scripts/build-release.sh v0.2.0 dist` 测试打包（需 Python 3、GNU coreutils 和空的输出目录）；本地脚本不会发布版本。
 
 本项目采用 [GNU AGPL v3.0](LICENSE)。Web 协议参数、验证流程、网盘与离线请求、上传端点处理参考并适配自 [OpenListTeam/OpenList 的 PikPak 驱动](https://github.com/OpenListTeam/OpenList/tree/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/drivers/pikpak)，GCID 算法参考 [OpenList 的实现](https://github.com/OpenListTeam/OpenList/blob/b3061d87af4a3d1c0cf35f93f1634cd5e5c55f12/pkg/utils/hash/gcid.go)。感谢上游贡献者。本项目与 PikPak 官方无隶属关系。
